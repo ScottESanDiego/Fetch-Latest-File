@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import stat
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -89,11 +90,13 @@ def validate_allowed_roots(options: dict[str, object]) -> dict[str, object]:
     for root in roots:
         try:
             path = Path(root).expanduser().resolve(strict=True)
-            if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
-                raise OSError("path must be a readable, searchable directory")
+            if not stat.S_ISDIR(path.stat().st_mode):
+                raise NotADirectoryError("path must be a directory")
             with os.scandir(path):
                 pass
-        except (OSError, RuntimeError) as err:
+            if not os.access(path, os.R_OK | os.X_OK):
+                raise PermissionError("path must be readable and searchable")
+        except (OSError, RuntimeError, ValueError) as err:
             raise vol.Invalid(f"Invalid allowed directory {root}: {err}") from err
         resolved.append(str(path))
     return {**options, CONF_ALLOWED_DIRECTORIES: resolved}

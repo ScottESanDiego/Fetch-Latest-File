@@ -1,6 +1,7 @@
 """Actual HA registration, action responses, sensor publication and lifecycle."""
 
 import asyncio
+import errno
 import os
 from datetime import timedelta, timezone
 from pathlib import Path
@@ -9,12 +10,13 @@ from unittest.mock import patch
 import probatio as vol
 import pytest
 import yaml
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components import fetch_latest_file as integration
 from custom_components.fetch_latest_file.const import DOMAIN
@@ -201,6 +203,31 @@ async def test_unload_cancels_active_queued_calls(hass, entry, tmp_path):
     assert runtime.expiry_task is None
 
 
+async def test_failed_unload_restores_runtime_and_expiry(hass, entry, tmp_path):
+    runtime = entry.runtime_data
+    sensor = runtime.sensor_entity
+    expiry_task = runtime.expiry_task
+    assert expiry_task is not None
+
+    with patch.object(
+        hass.config_entries, "async_forward_entry_unload", return_value=False
+    ):
+        assert not await hass.config_entries.async_unload(entry.entry_id)
+
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD
+    assert entry.error_reason_translation_key == "unload_platforms_failed"
+    assert hass.data[DOMAIN] is entry.runtime_data is runtime
+    assert runtime.sensor_entity is sensor
+    assert not runtime.unloading
+    assert expiry_task.cancelled()
+    assert runtime.expiry_task is not None and runtime.expiry_task is not expiry_task
+    assert not runtime.expiry_task.done()
+
+    path = tmp_path / "upload.jpg"
+    path.write_bytes(b"complete")
+    assert (await call(hass, tmp_path))["result"]["Overall"] == str(path)
+
+
 async def test_expiry_removes_targets_keeps_timestamp(hass, entry, tmp_path):
     await call(hass, tmp_path)
     runtime = entry.runtime_data
@@ -346,8 +373,6 @@ async def test_user_and_options_flows_reload(hass):
 
 
 async def test_minute_expiry_without_new_fetch(hass, entry, tmp_path):
-    from pytest_homeassistant_custom_component.common import async_fire_time_changed
-
     await call(hass, tmp_path)
     runtime = entry.runtime_data
     original = runtime.last_fetch
@@ -372,18 +397,114 @@ async def test_minute_expiry_without_new_fetch(hass, entry, tmp_path):
         {"max_files_to_check": 0},
         {"max_target_ids": 101},
         {"target_expiry_hours": 169},
-        {"allowed_directories": ["/does-not-exist-fetch-latest-tests"]},
+        {"allowed_directories": [None]},
     ],
 )
 async def test_invalid_stored_options_fail_setup(hass, options):
-    from homeassistant.config_entries import ConfigEntryState
-
     entry = MockConfigEntry(domain=DOMAIN, unique_id=DOMAIN, data={}, options=options)
     entry.add_to_hass(hass)
     assert not await hass.config_entries.async_setup(entry.entry_id)
     assert entry.state is ConfigEntryState.SETUP_ERROR
     assert DOMAIN not in hass.data
     assert hass.services.has_service(DOMAIN, "fetch")
+
+
+async def test_missing_allowed_root_retries_setup(hass, tmp_path):
+    ready_root = tmp_path / "ready"
+    ready_root.mkdir()
+    late_root = tmp_path / "late"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=DOMAIN,
+        data={},
+        options={"allowed_directories": [str(ready_root), str(late_root)]},
+    )
+    entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.error_reason_translation_key == "allowed_root_unavailable"
+    assert str(late_root) in entry.error_reason_translation_placeholders["error"]
+    assert DOMAIN not in hass.data
+    with pytest.raises(HomeAssistantError) as caught:
+        await call(hass, ready_root)
+    assert caught.value.translation_key == "unavailable"
+
+    late_root.mkdir()
+    path = late_root / "upload.jpg"
+    path.write_bytes(b"complete")
+    setup_finished = asyncio.Event()
+
+    def mark_setup_finished() -> None:
+        if entry.state is ConfigEntryState.LOADED:
+            setup_finished.set()
+
+    remove_listener = entry.async_on_state_change(mark_setup_finished)
+    try:
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
+        async with asyncio.timeout(5):
+            await setup_finished.wait()
+    finally:
+        remove_listener()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert (await call(hass, late_root))["result"]["Overall"] == str(path)
+
+
+@pytest.mark.parametrize(
+    ("error_number", "expected_state", "translation_key"),
+    [
+        (errno.ENODEV, ConfigEntryState.SETUP_RETRY, "allowed_root_unavailable"),
+        (errno.ENOTCONN, ConfigEntryState.SETUP_RETRY, "allowed_root_unavailable"),
+        (errno.ESTALE, ConfigEntryState.SETUP_RETRY, "allowed_root_unavailable"),
+        (errno.ETIMEDOUT, ConfigEntryState.SETUP_RETRY, "allowed_root_unavailable"),
+        (errno.EACCES, ConfigEntryState.SETUP_ERROR, "invalid_options"),
+    ],
+)
+async def test_allowed_root_stat_failure(
+    hass, tmp_path, error_number, expected_state, translation_key
+):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    original_stat = Path.stat
+
+    def failed_stat(path, *args, **kwargs):
+        if path == root:
+            raise OSError(error_number, os.strerror(error_number), path)
+        return original_stat(path, *args, **kwargs)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=DOMAIN,
+        data={},
+        options={"allowed_directories": [str(root)]},
+    )
+    entry.add_to_hass(hass)
+    with patch.object(Path, "stat", failed_stat):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+
+    assert entry.state is expected_state
+    assert entry.error_reason_translation_key == translation_key
+    assert str(root) in entry.error_reason_translation_placeholders["error"]
+    assert DOMAIN not in hass.data
+
+
+async def test_allowed_root_must_be_directory(hass, tmp_path):
+    root = tmp_path / "upload.jpg"
+    root.write_bytes(b"complete")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=DOMAIN,
+        data={},
+        options={"allowed_directories": [str(root)]},
+    )
+    entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.error_reason_translation_key == "invalid_options"
+    assert str(root) in entry.error_reason_translation_placeholders["error"]
+    assert DOMAIN not in hass.data
 
 
 async def test_legacy_integer_options_normalize_on_setup(hass):

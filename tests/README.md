@@ -10,8 +10,8 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`pyproject.toml` pins Home Assistant 2026.10.0, its compatible custom-component
-pytest plugin, and the test and lint tools. Tests load the real Home Assistant
+`pyproject.toml` pins Home Assistant and its official `pytest-homeassistant`
+plugin to 2026.12.0, alongside the test and lint tools. Tests load the real Home Assistant
 integration, config entries, service registry, sensor platform, and entity registry.
 They cover optional responses, translated errors, options, reload, disabled
 sensors, concurrency, and unload alongside scanner and upload-waiting behavior.

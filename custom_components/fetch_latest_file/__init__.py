@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import re
@@ -20,6 +21,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import (
     ConfigEntryError,
+    ConfigEntryNotReady,
     HomeAssistantError,
     ServiceValidationError,
 )
@@ -58,6 +60,13 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 SERVICE_FETCH = "fetch"
+RETRYABLE_ROOT_ERRORS = {
+    errno.ENOENT,
+    errno.ENODEV,
+    errno.ENOTCONN,
+    errno.ESTALE,
+    errno.ETIMEDOUT,
+}
 
 DEFAULT_TARGET_ID = "default"
 TARGET_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -308,12 +317,19 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: FetchLatestFileConfigEntry
-) -> bool:
+) -> None:
     """Create an entry-owned runtime and its publication platform."""
     try:
         options = validate_options(entry.options)
         options = await hass.async_add_executor_job(validate_allowed_roots, options)
     except vol.Invalid as err:
+        cause = err.__cause__
+        if isinstance(cause, OSError) and cause.errno in RETRYABLE_ROOT_ERRORS:
+            raise ConfigEntryNotReady(
+                translation_domain=DOMAIN,
+                translation_key="allowed_root_unavailable",
+                translation_placeholders={"error": str(err)},
+            ) from err
         raise ConfigEntryError(
             translation_domain=DOMAIN,
             translation_key="invalid_options",
@@ -331,24 +347,22 @@ async def async_setup_entry(
     runtime.expiry_task = entry.async_create_background_task(
         hass, runtime.async_expire(), "Fetch Latest File target expiry"
     )
-    return True
 
 
 async def async_unload_entry(
     hass: HomeAssistant, entry: FetchLatestFileConfigEntry
-) -> bool:
+) -> None:
     """Stop operations, then unload publication without removing the action."""
     runtime = entry.runtime_data
     await runtime.async_stop()
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        runtime.sensor_entity = None
-        if hass.data.get(DOMAIN) is runtime:
-            hass.data.pop(DOMAIN)
-    else:
+    try:
+        await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
+    except ConfigEntryError:
         runtime.unloading = False
         runtime.expiry_task = entry.async_create_background_task(
             hass, runtime.async_expire(), "Fetch Latest File target expiry"
         )
-        _LOGGER.error("Failed to unload Fetch Latest File sensor platform")
-    return unload_ok
+        raise
+    runtime.sensor_entity = None
+    if hass.data.get(DOMAIN) is runtime:
+        hass.data.pop(DOMAIN)

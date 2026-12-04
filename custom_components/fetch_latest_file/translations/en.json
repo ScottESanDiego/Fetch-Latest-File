@@ -113,6 +113,9 @@
     "unavailable": {
       "message": "Fetch Latest File is unavailable. Set up or reload the integration and try again."
     },
+    "allowed_root_unavailable": {
+      "message": "A configured allowed directory is unavailable. Home Assistant will retry setup: {error}"
+    },
     "invalid_options": {
       "message": "Invalid integration options: {error}"
     }

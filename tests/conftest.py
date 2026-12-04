@@ -2,12 +2,7 @@
 
 import pytest
 import pytest_asyncio
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-
-
-@pytest.fixture(autouse=True)
-def custom_components(enable_custom_integrations):
-    """Allow the actual custom integration to load."""
+from pytest_homeassistant.common import MockConfigEntry
 
 
 @pytest_asyncio.fixture

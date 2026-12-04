@@ -6,20 +6,17 @@ The original author archived the project. This fork maintains compatibility with
 
 ## Installation
 
-Version 4.3.0 requires Home Assistant 2026.10.0 or newer (Python 3.14.2 or newer).
+Version 4.4.0 requires Home Assistant 2026.12.0 or newer (Python 3.14.2 or newer).
 
-1. Add this HACS custom repository and install the integration:
+<!-- ha-marketplace:exclude-start -->
 
-   [![Open your Home Assistant instance and show the add repository dialog of the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ScottESanDiego&repository=Fetch-Latest-File&category=integration)
+[![Open Fetch Latest File in your Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=ScottESanDiego&repository=Fetch-Latest-File&category=integration)
 
-   <details>
-   <summary>Manual instructions</summary>
+To add the repository manually, go to **Settings → Marketplace → Add from link**. Enter the [repository URL](https://github.com/ScottESanDiego/Fetch-Latest-File) and select **Add**. Connect GitHub if prompted and select **Integration** if Marketplace asks for a type. Open **Fetch Latest File** in Marketplace and select **Install**.
 
-   In HACS, open the three-dot menu and select **Custom repositories**. Add the [repository URL](https://github.com/ScottESanDiego/Fetch-Latest-File), choose the **Integration** category, and click **Add**. Install **Fetch Latest File**.
+<!-- ha-marketplace:exclude-end -->
 
-   </details>
-
-2. Go to **Settings → Devices & Services → Add Integration → Fetch Latest File**.
+After installation, go to **Settings → Devices & Services → Add Integration → Fetch Latest File**.
 
 ## Usage
 
@@ -260,17 +257,66 @@ Set search and result-cleanup options in the integration settings:
 
 Cleanup preserves the sensor’s last-fetch timestamp. Directory traversal errors raise action errors. Reaching a scan limit returns available results with `scan_limit_reached` diagnostics.
 
+If a configured allowed directory is missing or temporarily unavailable at startup, Home Assistant retries setup. The fetch action reports that the integration is unavailable until all configured roots are ready. A readable, empty mount point passes the directory check, so an unmounted share that leaves such a directory may look like a successful scan with no matching files. If setup keeps retrying, check the saved path and confirm the storage is mounted and readable by Home Assistant.
+
 ## Uses
 
 For Reolink security cameras, an automation can fetch event snapshots and videos that meet a minimum size, then post them to a Discord channel. You can also fetch screenshots after home automation events or retrieve the latest logs for debugging.
 
-## Upgrading from 3.x.x to 4.y.y
+### Use Reolink snapshots as local media
+
+Map a directory dedicated to camera recordings in `configuration.yaml` and restart Home Assistant. Merge the entry into any existing `homeassistant.media_dirs` configuration. If you use `/media` as your default media directory, include `local: /media` to keep it available. Logged-in Home Assistant users can browse the mapped recordings under **Media → My media**. [Home Assistant local media setup](https://www.home-assistant.io/more-info/local-media/setup-media/)
+
+```yaml
+homeassistant:
+  media_dirs:
+    recordings: /mnt/recordings
+```
+
+For `/mnt/recordings/driveway.jpg`, the AI Task attachment ID is `media-source://media_source/recordings/driveway.jpg`. The Companion app notification image URL is `/media/recordings/driveway.jpg`.
+
+Use these actions in a script or automation. Adjust the directory and filename prefix for your camera, configure a preferred AI Task entity that accepts image attachments, and replace `notify.mobile_app_your_device` with your notification action. The condition stops the example when the fetch yields no JPEG under the mapped root. [AI Task setup](https://www.home-assistant.io/integrations/ai_task/#choosing-the-preferred-ai-task-entities) · [Companion notification attachments](https://companion.home-assistant.io/docs/notifications/notification-attachments/)
+
+```yaml
+- variables:
+    recordings_root: /mnt/recordings
+- action: fetch_latest_file.fetch
+  data:
+    directory: "{{ recordings_root }}"
+    filename: driveway
+    extension: [jpg]
+    wait_for_upload: true
+  response_variable: latest_files
+- condition: template
+  value_template: "{{ latest_files.result.get('jpg', '').startswith(recordings_root ~ '/') }}"
+- variables:
+    recording_path: "{{ latest_files.result.jpg[(recordings_root | length) + 1:] }}"
+- action: ai_task.generate_data
+  data:
+    task_name: Describe driveway snapshot
+    instructions: Describe what is visible in this snapshot in one sentence.
+    attachments:
+      media_content_id: "media-source://media_source/recordings/{{ recording_path }}"
+      media_content_type: image/jpeg
+  response_variable: caption
+- action: notify.mobile_app_your_device
+  data:
+    message: "{{ caption.data }}"
+    data:
+      image: "/media/recordings/{{ recording_path | urlencode }}"
+```
+
+See the [Reolink camera notification blueprint](https://github.com/ScottESanDiego/HomeAssistantBlueprints/blob/master/Reolink_Camera_Notification.yaml) for a complete automation with camera event triggers and upload-sequence selection.
+
+## Upgrading from earlier versions
+
+### Upgrading from 3.x to 4.x
 
 Version 4 changes the sensor attributes in ways that can break automations, templates, scripts, and dashboard cards written for version 3.
 
 Before upgrading:
 
-1. Make sure your Home Assistant installation is version 2026.10.0 or newer.
+1. Check the Home Assistant requirement for the version you are installing. Version 4.4.0 requires 2026.12.0 or newer.
 2. Find any references to `sensor.fetch_latest_file` attributes in automations, scripts, templates, and dashboards.
 3. Update those references to use the new `target_id` structure and extension-based attribute names.
 
@@ -308,23 +354,29 @@ Other upgrade notes:
 - New scan limits default to 10 subdirectory levels and 10000 files per service call. If a scan that worked in 3.x.x stops finding files, check the integration options and raise those limits if needed.
 - The new **Allowed directories** option defaults to blank, which preserves the older behavior of allowing any readable directory. If you configure allowed directories, service calls can only scan inside those roots.
 
-## Upgrading to 4.2.0
+### Upgrading within 4.x
+
+#### 4.2.0
 
 Update Home Assistant to 2026.10.0 or newer before installing 4.2.0. Upload waiting remains optional, and existing calls keep their defaults. You can adopt action responses without changing sensor templates. Review automations that depend on invalid-input calls continuing: these calls now raise translated errors. Timeouts and no-match outcomes still complete without raising.
 
 If you use unusual extensions, add the extra `ext_` prefix to keys for literal `no_extension` and every `ext_` prefix, as described above. Ordinary extensions such as `jpg` and `mp4` keep their keys.
 
-### Version 4.3.0
+#### 4.2.1
 
-Optional upload-sequence selection chooses any positive image position while preserving independently selected video paths. The Reolink blueprint exposes **Image Position** in **Upload Tuning**, defaulting to the first image. Sequence detection uses filesystem update times with configurable gap and lookback windows. Existing service calls that omit `burst_position` keep their previous selection behavior.
+Unexpected notification failures now fall back to stability checks within the original timeout and report `notifications_unavailable`. Notification failures and repeated cancellation release filesystem watches. Action responses remain optional and work with the visual action editor. The integration options form now opens and saves correctly.
 
-### Version 4.2.2 fixes
+#### 4.2.2
 
 Upload waiting now pins file identity, waits for observed completion, and never substitutes later arrivals or older completed files. Optional per-extension freshness uses a fixed configurable recency window to await an event image while allowing an existing video. No-wait behavior is unchanged.
 
-### Version 4.2.1 fixes
+#### 4.3.0
 
-Unexpected notification failures now fall back to stability checks within the original timeout and report `notifications_unavailable`. Notification failures and repeated cancellation release filesystem watches. Action responses remain optional and work with the visual action editor. The integration options form now opens and saves correctly.
+Optional upload-sequence selection chooses any positive image position while preserving independently selected video paths. The Reolink blueprint exposes **Image Position** in **Upload Tuning**, defaulting to the first image. Sequence detection uses filesystem update times with configurable gap and lookback windows. Existing service calls that omit `burst_position` keep their previous selection behavior.
+
+#### 4.4.0
+
+Update Home Assistant to 2026.12.0 or newer before installing 4.4.0. Setup now retries when a saved directory is temporarily unavailable. Existing fetch calls and sensor attributes work as before.
 
 ## Support
 
